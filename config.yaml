@@ -14,8 +14,8 @@ paths:
 
 # --- Mo hinh ---
 model:
-  detector:         "D:/NIENLUANNGANH/models/pretrained/yolo11s.pt"
-  detector_type:    "yolo11s"       # yolo8s | yolo11s | yolo11n
+  detector:         "D:/NIENLUANNGANH/models/pretrained/yolov8s.pt"
+  detector_type:    "yolov8s"       # yolo8s | yolo11s | yolo11n
   use_fp16:         true            # Mixed Precision (tiet kiem VRAM)
   device:           "cuda:0"        # cuda:0 | cpu
   img_size:         640

@@ -55,13 +55,28 @@ try:
     if _cfg_path.exists():
         with open(_cfg_path, "r", encoding="utf-8") as _f:
             _cfg = yaml.safe_load(_f)
-        _DEFAULT_MODEL    = _cfg.get("model", {}).get("detector", _DEFAULT_MODEL)
+        cfg_model = _cfg.get("model", {}).get("detector", "")
+        if cfg_model and Path(cfg_model).exists():
+            _DEFAULT_MODEL = cfg_model
         _DEFAULT_EVIDENCE = _cfg.get("paths", {}).get("evidence_dir", _DEFAULT_EVIDENCE)
         _sl = _cfg.get("stop_line", {})
         _DEFAULT_STOP    = _sl.get("stop_line_coords",    _DEFAULT_STOP)
         _DEFAULT_CONFIRM = _sl.get("confirm_line_coords", _DEFAULT_CONFIRM)
 except Exception:
     pass
+
+# Tu dong kiem tra va tim kiem file .pt co san trong models/pretrained/
+if not Path(_DEFAULT_MODEL).exists():
+    _pretrained_dir = PROJECT_ROOT / "models" / "pretrained"
+    for _candidate in ["yolov8s.pt", "yolo11s.pt", "yolov8n.pt", "yolo11n.pt"]:
+        _cand_path = _pretrained_dir / _candidate
+        if _cand_path.exists():
+            _DEFAULT_MODEL = str(_cand_path)
+            break
+    if not Path(_DEFAULT_MODEL).exists() and _pretrained_dir.exists():
+        _pt_files = list(_pretrained_dir.glob("*.pt"))
+        if _pt_files:
+            _DEFAULT_MODEL = str(_pt_files[0])
 
 
 # ===========================================================================

@@ -92,7 +92,7 @@ class TrafficLightClassifier:
     def __init__(
         self,
         roi: Optional[Union[Tuple[int, int, int, int], List[float], Tuple[float, ...]]] = None,
-        min_ratio: float = 0.10,
+        min_ratio: float = 0.03,
         smoothing_window: int = 5,
     ) -> None:
         self.roi = roi
@@ -121,22 +121,32 @@ class TrafficLightClassifier:
         # Tọa độ pixel thông thường
         return (int(r[0]), int(r[1]), int(r[2]), int(r[3]))
 
-    def classify(self, frame: np.ndarray) -> TrafficLightResult:
+    def classify(
+        self,
+        frame: np.ndarray,
+        custom_roi: Optional[Tuple[int, int, int, int]] = None,
+    ) -> TrafficLightResult:
         """
         Phân loại trạng thái đèn tín hiệu từ khung hình.
 
         Args:
             frame: Ảnh numpy BGR kích thước (H, W, 3).
+            custom_roi: Vùng hộp đèn tùy chọn do YOLO phát hiện [x1, y1, x2, y2].
 
         Returns:
             TrafficLightResult: Kết quả phân tích kèm trạng thái đã được làm mịn.
         """
-        pixel_roi = self._resolve_roi(frame.shape)
+        if custom_roi is not None:
+            pixel_roi = custom_roi
+        else:
+            pixel_roi = self._resolve_roi(frame.shape)
 
         if pixel_roi is not None:
             x1, y1, x2, y2 = pixel_roi
+            h_f, w_f = frame.shape[:2]
+            x1, y1 = max(0, int(x1)), max(0, int(y1))
+            x2, y2 = min(w_f, int(x2)), min(h_f, int(y2))
             if x2 <= x1 or y2 <= y1:
-                logger.warning(f"ROI không hợp lệ: {pixel_roi}")
                 return TrafficLightResult(LightState.UNKNOWN, 0.0)
             roi_img = frame[y1:y2, x1:x2]
         else:
@@ -147,36 +157,64 @@ class TrafficLightClassifier:
 
         # Chuyển sang không gian màu HSV
         hsv = cv2.cvtColor(roi_img, cv2.COLOR_BGR2HSV)
-        total_pixels = float(hsv.shape[0] * hsv.shape[1])
+        h_roi, w_roi = hsv.shape[:2]
+        total_pixels = float(h_roi * w_roi)
 
-        # Tạo mask lọc màu
-        red_mask_1 = cv2.inRange(hsv, self.RED_RANGES[0][0], self.RED_RANGES[0][1])
-        red_mask_2 = cv2.inRange(hsv, self.RED_RANGES[1][0], self.RED_RANGES[1][1])
+        # Tạo mask lọc màu nhạy sáng ngoài trời (S >= 45, V >= 60)
+        red_mask_1 = cv2.inRange(hsv, np.array([0, 45, 60], dtype=np.uint8), np.array([12, 255, 255], dtype=np.uint8))
+        red_mask_2 = cv2.inRange(hsv, np.array([165, 45, 60], dtype=np.uint8), np.array([180, 255, 255], dtype=np.uint8))
         red_mask = cv2.bitwise_or(red_mask_1, red_mask_2)
 
-        yellow_mask = cv2.inRange(hsv, self.YELLOW_RANGE[0], self.YELLOW_RANGE[1])
-        green_mask = cv2.inRange(hsv, self.GREEN_RANGE[0], self.GREEN_RANGE[1])
+        yellow_mask = cv2.inRange(hsv, np.array([13, 45, 60], dtype=np.uint8), np.array([38, 255, 255], dtype=np.uint8))
+        green_mask = cv2.inRange(hsv, np.array([39, 45, 60], dtype=np.uint8), np.array([98, 255, 255], dtype=np.uint8))
 
         red_ratio = cv2.countNonZero(red_mask) / total_pixels
         yellow_ratio = cv2.countNonZero(yellow_mask) / total_pixels
         green_ratio = cv2.countNonZero(green_mask) / total_pixels
 
-        ratios = {
-            LightState.RED: red_ratio,
-            LightState.YELLOW: yellow_ratio,
-            LightState.GREEN: green_ratio,
+        # --- Phân tích kết hợp Không gian (Spatial Position): Top=Đỏ, Mid=Vàng, Bot=Xanh ---
+        v_channel = hsv[:, :, 2]
+        score_red = red_ratio * 4.0
+        score_yellow = yellow_ratio * 4.0
+        score_green = green_ratio * 4.0
+
+        if h_roi >= 6:
+            # 3 vùng phân bố theo chiều dọc của đèn giao thông chuẩn
+            top_v = float(np.mean(v_channel[: h_roi // 3, :]))
+            mid_v = float(np.mean(v_channel[h_roi // 3 : 2 * h_roi // 3, :]))
+            bot_v = float(np.mean(v_channel[2 * h_roi // 3 :, :]))
+
+            top_red_count = cv2.countNonZero(red_mask[: h_roi // 3, :])
+            mid_yel_count = cv2.countNonZero(yellow_mask[h_roi // 3 : 2 * h_roi // 3, :])
+            bot_grn_count = cv2.countNonZero(green_mask[2 * h_roi // 3 :, :])
+
+            # Tăng trọng số nếu màu rơi trúng vị trí bóng đèn vật lý
+            score_red += (top_red_count / max(1.0, float(h_roi // 3 * w_roi))) * 3.0
+            score_yellow += (mid_yel_count / max(1.0, float(h_roi // 3 * w_roi))) * 3.0
+            score_green += (bot_grn_count / max(1.0, float(h_roi // 3 * w_roi))) * 3.0
+
+            # Bổ trợ độ sáng khi đèn bị chói sáng trắng
+            if top_v > 140 and top_v > bot_v + 15:
+                score_red += 0.25
+            elif bot_v > 140 and bot_v > top_v + 15:
+                score_green += 0.25
+            elif mid_v > 140 and mid_v > top_v + 15 and mid_v > bot_v + 15:
+                score_yellow += 0.25
+
+        scores = {
+            LightState.RED: score_red,
+            LightState.YELLOW: score_yellow,
+            LightState.GREEN: score_green,
         }
+        best_state, best_score = max(scores.items(), key=lambda item: item[1])
 
-        # Tìm màu có tỉ lệ cao nhất
-        best_state, best_ratio = max(ratios.items(), key=lambda item: item[1])
-
-        # Đánh giá theo ngưỡng tối thiểu
-        if best_ratio < self.min_ratio:
+        # Ngưỡng kích hoạt
+        if best_score >= 0.08:
+            raw_state = best_state
+            raw_conf = min(best_score / 0.5, 1.0)
+        else:
             raw_state = LightState.UNKNOWN
             raw_conf = 0.0
-        else:
-            raw_state = best_state
-            raw_conf = min(best_ratio / 0.35, 1.0)
 
         # Cập nhật bộ đệm lịch sử
         self._history_states.append(raw_state)

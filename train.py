@@ -32,6 +32,8 @@ from pathlib import Path
 # Thiết lập root
 PROJECT_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(PROJECT_ROOT))
+# Tránh lỗi quyền truy cập file settings trên Windows
+os.environ.setdefault("YOLO_CONFIG_DIR", str(PROJECT_ROOT / ".ultralytics"))
 
 logging.basicConfig(
     level=logging.INFO,
@@ -44,7 +46,7 @@ logger = logging.getLogger("TrainYOLO")
 def train_yolo(
     model_name: str = "yolo11s.pt",
     data_yaml: str = "dataset/data.yaml",
-    epochs: int = 50,
+    epochs: int = 15,
     batch_size: int = 16,
     img_size: int = 640,
     device: str = "0",

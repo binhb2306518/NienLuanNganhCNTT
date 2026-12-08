@@ -21,8 +21,13 @@ Kiến trúc giao diện (3 panel):
 """
 
 import logging
+import os
 import sys
 from pathlib import Path
+
+# Thiet lap cau hinh YOLO local
+PROJECT_ROOT = Path(__file__).parent.resolve()
+os.environ.setdefault("YOLO_CONFIG_DIR", str(PROJECT_ROOT / ".ultralytics"))
 
 # ---------------------------------------------------------------------------
 # Cấu hình logging trước khi import bất kỳ thứ gì

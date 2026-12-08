@@ -1,0 +1,19 @@
+{
+  "settings_version": "0.0.8",
+  "datasets_dir": "D:\\datasets",
+  "weights_dir": "D:\\NIENLUANNGANH\\weights",
+  "runs_dir": "D:\\NIENLUANNGANH\\runs",
+  "uuid": "e50d95145e15b77bd72cebaa3b8d0a4409d13a4870a55a30584b51c2a480fa58",
+  "sync": true,
+  "api_key": "",
+  "openai_api_key": "",
+  "clearml": true,
+  "comet": true,
+  "dvc": true,
+  "mlflow": true,
+  "raytune": true,
+  "tensorboard": false,
+  "wandb": false,
+  "vscode_msg": true,
+  "openvino_msg": true
+}

@@ -43,6 +43,7 @@ class VideoLabel(QLabel):
     """
 
     line_drawn = pyqtSignal(list)   # [[x1,y1],[x2,y2]] pixel coords trên video gốc
+    roi_drawn  = pyqtSignal(list)   # [x1, y1, x2, y2] pixel ROI trên video gốc
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -51,17 +52,20 @@ class VideoLabel(QLabel):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setStyleSheet("background-color: #111111; border-radius: 6px;")
 
-        self._draw_mode   = False          # Bật/tắt chế độ vẽ vạch
+        self._draw_mode   = False          # Bật/tắt chế độ vẽ
+        self._draw_type   = "line"         # "line" hoặc "roi"
         self._click_pts: List[Tuple[int,int]] = []
         self._orig_size: Optional[Tuple[int,int]] = None  # (w, h) video gốc
 
-        # Giữ 2 vạch cấu hình để vẽ nhánh trên label
+        # Giữ 2 vạch cấu hình và ROI đèn để vẽ
         self._stop_line_px: Optional[List[List[int]]] = None
         self._confirm_line_px: Optional[List[List[int]]] = None
+        self._light_roi_px: Optional[List[int]] = None
 
-    def set_draw_mode(self, enabled: bool) -> None:
-        """Bật/tắt chế độ vẽ vạch bằng chuột."""
+    def set_draw_mode(self, enabled: bool, draw_type: str = "line") -> None:
+        """Bật/tắt chế độ vẽ vạch hoặc vẽ ROI bằng chuột."""
         self._draw_mode = enabled
+        self._draw_type = draw_type
         self._click_pts.clear()
         cursor = Qt.CursorShape.CrossCursor if enabled else Qt.CursorShape.ArrowCursor
         self.setCursor(cursor)
@@ -70,10 +74,12 @@ class VideoLabel(QLabel):
         self,
         stop_line: Optional[List[List[int]]],
         confirm_line: Optional[List[List[int]]],
+        light_roi: Optional[List[int]] = None,
     ) -> None:
-        """Cập nhật tọa độ vạch để hiển thị trên label (pixel video gốc)."""
+        """Cập nhật tọa độ vạch và ROI đèn để hiển thị trên label (pixel video gốc)."""
         self._stop_line_px    = stop_line
         self._confirm_line_px = confirm_line
+        self._light_roi_px    = light_roi
 
     def update_frame(self, jpeg_bytes: bytes, orig_w: int, orig_h: int) -> None:
         """Cập nhật frame mới từ bytes JPEG."""
@@ -100,8 +106,14 @@ class VideoLabel(QLabel):
         self._click_pts.append(pt)
 
         if len(self._click_pts) == 2:
-            line = [list(self._click_pts[0]), list(self._click_pts[1])]
-            self.line_drawn.emit(line)
+            if self._draw_type == "roi":
+                x1, y1 = self._click_pts[0]
+                x2, y2 = self._click_pts[1]
+                roi = [min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)]
+                self.roi_drawn.emit(roi)
+            else:
+                line = [list(self._click_pts[0]), list(self._click_pts[1])]
+                self.line_drawn.emit(line)
             self._click_pts.clear()
 
     def _label_to_video(self, lx: float, ly: float) -> Optional[Tuple[int, int]]:
@@ -203,6 +215,9 @@ class ViolationTable(QTableWidget):
             self.setItem(row, col, item)
 
         self.scrollToBottom()
+        # Tự động chọn dòng vi phạm mới nhất để hiển thị bằng chứng ngay lập tức
+        self.selectRow(row)
+        self.row_selected.emit(ev_dict)
 
     def _on_cell_clicked(self, row: int, _col: int) -> None:
         if 0 <= row < len(self._rows_data):

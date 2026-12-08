@@ -79,8 +79,10 @@ class PipelineWorker(QThread):
         evidence_dir: str = "evidence",
         conf_thresh: float = 0.35,
         img_size: int = 640,
-        red_stable_frames: int = 15,
+        red_stable_frames: int = 5,
         allow_right_turn: bool = False,
+        light_mode: str = "auto",
+        traffic_light_roi: Optional[List[int]] = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -93,6 +95,8 @@ class PipelineWorker(QThread):
         self.img_size         = img_size
         self.red_stable_frames = red_stable_frames
         self.allow_right_turn = allow_right_turn
+        self.light_mode       = light_mode
+        self.traffic_light_roi = traffic_light_roi
 
         self._running  = True
         self._paused   = False
@@ -101,6 +105,14 @@ class PipelineWorker(QThread):
     # ------------------------------------------------------------------
     # Điều khiển từ luồng UI
     # ------------------------------------------------------------------
+    def set_light_mode(self, mode: str) -> None:
+        with QMutexLocker(self._mutex):
+            self.light_mode = mode
+
+    def set_light_roi(self, roi: List[int]) -> None:
+        with QMutexLocker(self._mutex):
+            self.traffic_light_roi = list(roi)
+
     def pause(self) -> None:
         with QMutexLocker(self._mutex):
             self._paused = True
@@ -123,22 +135,34 @@ class PipelineWorker(QThread):
         track_states: Dict[int, TrackedObject],
         frame_idx: int,
         history_len: int = 50,
-    ) -> List[TrackedObject]:
+    ) -> Tuple[List[TrackedObject], Optional[List[int]]]:
         if not results or results[0].boxes is None:
-            return []
+            return [], None
         boxes_data = results[0].boxes
-        if boxes_data.id is None:
-            return []
 
-        CLASS_NAMES = {0: "car", 1: "motorcycle", 2: "bus", 3: "truck", 4: "traffic_light"}
-        active: List[TrackedObject] = []
-
-        ids   = boxes_data.id.cpu().numpy().astype(int)
         xyxy  = boxes_data.xyxy.cpu().numpy().astype(int)
         confs = boxes_data.conf.cpu().numpy().astype(float)
         clses = boxes_data.cls.cpu().numpy().astype(int)
 
+        # 1. Tìm box đèn giao thông (class 4) có độ tin cậy cao nhất
+        best_light_box: Optional[List[int]] = None
+        best_light_conf = 0.0
+        for b_box, b_conf, b_cls in zip(xyxy, confs, clses):
+            if int(b_cls) == 4 and float(b_conf) > best_light_conf:
+                best_light_conf = float(b_conf)
+                best_light_box = [int(v) for v in b_box]
+
+        if boxes_data.id is None:
+            return [], best_light_box
+
+        CLASS_NAMES = {0: "car", 1: "motorcycle", 2: "bus", 3: "truck", 4: "traffic_light"}
+        active: List[TrackedObject] = []
+        ids = boxes_data.id.cpu().numpy().astype(int)
+
         for tid, box, conf, cls_id in zip(ids, xyxy, confs, clses):
+            if int(cls_id) == 4:
+                continue  # Đèn giao thông không đưa vào danh sách xe vi phạm
+
             x1, y1, x2, y2 = box
             bc = ((x1 + x2) // 2, y2)
             cname = CLASS_NAMES.get(int(cls_id), f"cls{cls_id}")
@@ -163,7 +187,7 @@ class PipelineWorker(QThread):
 
             track_states[tid].history.append(bc)
             active.append(track_states[tid])
-        return active
+        return active, best_light_box
 
     # ------------------------------------------------------------------
     # Ve overlay lên frame
@@ -179,8 +203,23 @@ class PipelineWorker(QThread):
         frame_idx: int,
         total_frames: int,
         violation_count: int,
+        detected_light_box: Optional[List[int]] = None,
     ) -> np.ndarray:
         out = frame.copy()
+
+        # Vẽ box đèn giao thông nếu YOLO phát hiện
+        if detected_light_box is not None:
+            lx1, ly1, lx2, ly2 = detected_light_box
+            lt_box_color = {
+                LightState.RED: (0, 0, 255),
+                LightState.GREEN: (0, 255, 0),
+                LightState.YELLOW: (0, 255, 255),
+            }.get(light_state, (200, 200, 200))
+            cv2.rectangle(out, (lx1, ly1), (lx2, ly2), lt_box_color, 2)
+            cv2.putText(
+                out, f"DEN: {light_state.value}", (lx1, max(ly1 - 5, 15)),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.55, lt_box_color, 2
+            )
 
         # Vạch dừng
         sl = self.stop_line
@@ -309,13 +348,28 @@ class PipelineWorker(QThread):
                     source=frame, conf=self.conf_thresh,
                     imgsz=self.img_size, tracker="bytetrack.yaml",
                     persist=True, verbose=False, device=device,
-                    classes=[0, 1, 2, 3],
+                    classes=[0, 1, 2, 3, 4],
                 )
 
-                tracks = self._parse_results(results, track_states, frame_idx)
+                tracks, detected_light_box = self._parse_results(results, track_states, frame_idx)
 
-                # Nhận diện đèn tín hiệu (HSV)
-                light_res = light_cls.classify(frame)
+                # Xác định trạng thái đèn tín hiệu theo chế độ
+                with QMutexLocker(self._mutex):
+                    cur_mode = self.light_mode
+                    user_roi = self.traffic_light_roi
+
+                target_roi = user_roi if user_roi is not None else detected_light_box
+
+                if cur_mode == "force_red":
+                    light_res = TrafficLightResult(state=LightState.RED, confidence=1.0)
+                elif cur_mode == "force_green":
+                    light_res = TrafficLightResult(state=LightState.GREEN, confidence=1.0)
+                elif cur_mode == "force_yellow":
+                    light_res = TrafficLightResult(state=LightState.YELLOW, confidence=1.0)
+                else:
+                    # Chế độ tự động: ưu tiên user_roi (do người dùng khoanh vùng),
+                    # nếu chưa khoanh thì dùng detected_light_box do YOLO phát hiện!
+                    light_res = light_cls.classify(frame, custom_roi=target_roi)
 
                 vio_det.update_light(light_res)
                 extractor.push_frame(frame_idx, frame)
@@ -327,7 +381,8 @@ class PipelineWorker(QThread):
                         violated_ids.add(t.track_id)
                         try:
                             ev_path = extractor.save(ev, crossing_frame=frame)
-                        except Exception:
+                        except Exception as ex:
+                            logger.exception("Lỗi khi lưu bằng chứng: %s", ex)
                             ev_path = ""
                         # Phát tín hiệu vi phạm (dict để tuần tự hóa qua signal)
                         self.violation_found.emit({
@@ -351,6 +406,7 @@ class PipelineWorker(QThread):
                 annotated = self._draw_overlay(
                     frame, tracks, violated_ids, crossed_ids,
                     light_res.state, fps_val, frame_idx, total_frames, len(violated_ids),
+                    detected_light_box=target_roi,
                 )
 
                 # Encode JPEG và phát ra signal

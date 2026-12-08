@@ -29,7 +29,7 @@ from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
     QSplitter, QToolBar, QPushButton, QFileDialog,
     QMessageBox, QLabel, QGroupBox, QStatusBar,
-    QSizePolicy, QFrame,
+    QSizePolicy, QFrame, QComboBox,
 )
 
 PROJECT_ROOT = Path(__file__).parent.parent.resolve()
@@ -47,6 +47,7 @@ _DEFAULT_MODEL    = str(PROJECT_ROOT / "models" / "pretrained" / "yolov8s.pt")
 _DEFAULT_EVIDENCE = str(PROJECT_ROOT / "evidence")
 _DEFAULT_STOP     = [[100, 400], [900, 400]]
 _DEFAULT_CONFIRM  = [[100, 450], [900, 450]]
+_DEFAULT_LIGHT_ROI = None
 
 # Cố gắng đọc config.yaml
 try:
@@ -62,6 +63,8 @@ try:
         _sl = _cfg.get("stop_line", {})
         _DEFAULT_STOP    = _sl.get("stop_line_coords",    _DEFAULT_STOP)
         _DEFAULT_CONFIRM = _sl.get("confirm_line_coords", _DEFAULT_CONFIRM)
+        _tl = _cfg.get("traffic_light", {})
+        _DEFAULT_LIGHT_ROI = _tl.get("roi_pixel", None)
 except Exception:
     pass
 
@@ -174,10 +177,11 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(900, 600)
         self.setStyleSheet(APP_STYLE)
 
-        # Cấu hình vạch
+        # Cấu hình vạch và vùng đèn
         self._stop_line:    List[List[int]] = [list(p) for p in _DEFAULT_STOP]
         self._confirm_line: List[List[int]] = [list(p) for p in _DEFAULT_CONFIRM]
-        self._draw_target: Optional[str] = None   # "stop" | "confirm" | None
+        self._light_roi:    Optional[List[int]] = _DEFAULT_LIGHT_ROI
+        self._draw_target: Optional[str] = None   # "stop" | "confirm" | "roi" | None
 
         # Worker
         self._worker: Optional[PipelineWorker] = None
@@ -254,6 +258,54 @@ class MainWindow(QMainWindow):
         self._btn_draw_confirm.clicked.connect(lambda: self._enter_draw_mode("confirm"))
         tb.addWidget(self._btn_draw_confirm)
 
+        # Chọn vùng đèn tín hiệu (ROI)
+        self._btn_draw_roi = QPushButton("🎯 Chọn vị trí cây đèn")
+        self._btn_draw_roi.setObjectName("btn_draw_roi")
+        self._btn_draw_roi.setCheckable(True)
+        self._btn_draw_roi.setToolTip(
+            "Click góc trên-trái rồi góc dưới-phải của cây đèn tín hiệu trên video"
+        )
+        self._btn_draw_roi.setStyleSheet("""
+            QPushButton#btn_draw_roi {
+                background-color: #313244; border-color: #89b4fa; color: #89b4fa;
+            }
+            QPushButton#btn_draw_roi:hover { background-color: #45475a; }
+            QPushButton#btn_draw_roi:checked { background-color: #89b4fa; color: #11111b; font-weight: bold; }
+        """)
+        self._btn_draw_roi.clicked.connect(lambda: self._enter_draw_mode("roi"))
+        tb.addWidget(self._btn_draw_roi)
+
+        tb.addSeparator()
+
+        # Chọn chế độ tín hiệu đèn
+        lbl_light = QLabel(" Tín hiệu đèn: ")
+        lbl_light.setStyleSheet("color: #cdd6f4; font-weight: bold;")
+        tb.addWidget(lbl_light)
+
+        self._combo_light = QComboBox()
+        self._combo_light.addItem("🤖 AI Tự động nhận diện (YOLO + HSV)", "auto")
+        self._combo_light.addItem("🔴 Cố định ĐÈN ĐỎ (Test / Bắt vi phạm)", "force_red")
+        self._combo_light.addItem("🟢 Cố định ĐÈN XANH (Không phạt)", "force_green")
+        self._combo_light.addItem("🟡 Cố định ĐÈN VÀNG", "force_yellow")
+        self._combo_light.setStyleSheet("""
+            QComboBox {
+                background-color: #313244;
+                color: #f38ba8;
+                font-weight: bold;
+                border: 1px solid #45475a;
+                border-radius: 5px;
+                padding: 4px 10px;
+                min-width: 190px;
+            }
+            QComboBox QAbstractItemView {
+                background-color: #1e1e2e;
+                color: #cdd6f4;
+                selection-background-color: #45475a;
+            }
+        """)
+        self._combo_light.currentIndexChanged.connect(self._on_light_mode_changed)
+        tb.addWidget(self._combo_light)
+
         # Nhãn chế độ vẽ
         self._mode_lbl = QLabel("")
         self._mode_lbl.setObjectName("mode_lbl")
@@ -277,6 +329,7 @@ class MainWindow(QMainWindow):
 
         self._video_lbl = VideoLabel()
         self._video_lbl.line_drawn.connect(self._on_line_drawn)
+        self._video_lbl.roi_drawn.connect(self._on_roi_drawn)
         left_layout.addWidget(self._video_lbl)
 
         # Thông tin tọa độ vạch
@@ -334,13 +387,14 @@ class MainWindow(QMainWindow):
     def _update_line_display(self) -> None:
         sl = self._stop_line
         cl = self._confirm_line
+        roi_str = f"   |   Đèn: [{self._light_roi[0]},{self._light_roi[1]}]-[{self._light_roi[2]},{self._light_roi[3]}]" if self._light_roi else "   |   Đèn: Tự động (AI)"
         self._line_info_lbl.setText(
             f"Vạch dừng: [{sl[0][0]},{sl[0][1]}]→[{sl[1][0]},{sl[1][1]}]   |   "
-            f"Vạch xác nhận: [{cl[0][0]},{cl[0][1]}]→[{cl[1][0]},{cl[1][1]}]"
+            f"Vạch xác nhận: [{cl[0][0]},{cl[0][1]}]→[{cl[1][0]},{cl[1][1]}]" + roi_str
         )
-        self._video_lbl.set_reference_lines(self._stop_line, self._confirm_line)
+        self._video_lbl.set_reference_lines(self._stop_line, self._confirm_line, self._light_roi)
         self._status.showMessage(
-            f"Stop Line: {self._stop_line}   |   Confirm Line: {self._confirm_line}"
+            f"Stop: {self._stop_line} | Confirm: {self._confirm_line} | ROI Đèn: {self._light_roi if self._light_roi else 'Tự động'}"
         )
 
     # ------------------------------------------------------------------
@@ -390,13 +444,16 @@ class MainWindow(QMainWindow):
             self._worker.stop()
             self._worker.wait(3000)
 
+        cur_light_mode = self._combo_light.currentData() or "auto"
         self._worker = PipelineWorker(
             video_path   = self._video_path,
             model_path   = self._model_path,
             stop_line    = self._stop_line,
             confirm_line = self._confirm_line,
             evidence_dir = _DEFAULT_EVIDENCE,
-            red_stable_frames = 15,
+            red_stable_frames = 5,
+            light_mode   = cur_light_mode,
+            traffic_light_roi = self._light_roi,
         )
         self._worker.frame_ready.connect(self._on_frame_ready)
         self._worker.violation_found.connect(self._on_violation_found)
@@ -423,6 +480,12 @@ class MainWindow(QMainWindow):
             self._worker.resume()
             self._btn_pause.setText("⏸  Tạm dừng")
             self._status.showMessage("🔄  Đang chạy...")
+
+    def _on_light_mode_changed(self) -> None:
+        mode = self._combo_light.currentData() or "force_red"
+        if self._worker and self._worker.isRunning():
+            self._worker.set_light_mode(mode)
+        self._status.showMessage(f"Đã chuyển chế độ đèn sang: {self._combo_light.currentText()}")
 
     def _on_stop(self) -> None:
         if self._worker:
@@ -465,27 +528,37 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _enter_draw_mode(self, target: str) -> None:
-        """Bật chế độ vẽ cho vạch dừng ('stop') hoặc vạch xác nhận ('confirm')."""
+        """Bật chế độ vẽ cho vạch dừng ('stop'), vạch xác nhận ('confirm') hoặc vùng đèn ('roi')."""
         if self._draw_target == target:
             # Toggle off
             self._draw_target = None
             self._video_lbl.set_draw_mode(False)
             self._btn_draw_stop.setChecked(False)
             self._btn_draw_confirm.setChecked(False)
+            self._btn_draw_roi.setChecked(False)
             self._mode_lbl.setText("")
             return
 
         self._draw_target = target
-        self._video_lbl.set_draw_mode(True)
 
         if target == "stop":
             self._btn_draw_stop.setChecked(True)
             self._btn_draw_confirm.setChecked(False)
+            self._btn_draw_roi.setChecked(False)
+            self._video_lbl.set_draw_mode(True, "line")
             self._mode_lbl.setText("✏  Đang vẽ VẠCH DỪNG  —  Click điểm 1 rồi điểm 2")
-        else:
+        elif target == "confirm":
             self._btn_draw_confirm.setChecked(True)
             self._btn_draw_stop.setChecked(False)
+            self._btn_draw_roi.setChecked(False)
+            self._video_lbl.set_draw_mode(True, "line")
             self._mode_lbl.setText("✏  Đang vẽ VẠCH XÁC NHẬN  —  Click điểm 1 rồi điểm 2")
+        elif target == "roi":
+            self._btn_draw_roi.setChecked(True)
+            self._btn_draw_stop.setChecked(False)
+            self._btn_draw_confirm.setChecked(False)
+            self._video_lbl.set_draw_mode(True, "roi")
+            self._mode_lbl.setText("🎯  Đang chọn VÙNG ĐÈN  —  Click góc trên-trái rồi góc dưới-phải của cây đèn")
 
     def _on_line_drawn(self, line: list) -> None:
         """Nhận tọa độ vạch vừa vẽ từ VideoLabel."""
@@ -499,10 +572,41 @@ class MainWindow(QMainWindow):
         self._video_lbl.set_draw_mode(False)
         self._btn_draw_stop.setChecked(False)
         self._btn_draw_confirm.setChecked(False)
+        self._btn_draw_roi.setChecked(False)
         self._mode_lbl.setText("")
 
         self._update_line_display()
         logger.info(f"Vạch cập nhật: Stop={self._stop_line}  Confirm={self._confirm_line}")
+
+    def _on_roi_drawn(self, roi: list) -> None:
+        """Nhận tọa độ ROI cây đèn vừa chọn từ VideoLabel."""
+        self._light_roi = roi
+        self._draw_target = None
+        self._video_lbl.set_draw_mode(False)
+        self._btn_draw_roi.setChecked(False)
+        self._mode_lbl.setText("")
+
+        self._update_line_display()
+        if self._worker and self._worker.isRunning():
+            self._worker.set_light_roi(roi)
+
+        # Lưu lại vào config.yaml để lần sau không cần vẽ lại
+        try:
+            import yaml
+            cfg_p = PROJECT_ROOT / "config.yaml"
+            if cfg_p.exists():
+                with open(cfg_p, "r", encoding="utf-8") as f:
+                    c = yaml.safe_load(f) or {}
+                if "traffic_light" not in c:
+                    c["traffic_light"] = {}
+                c["traffic_light"]["roi_pixel"] = roi
+                with open(cfg_p, "w", encoding="utf-8") as f:
+                    yaml.dump(c, f, sort_keys=False)
+        except Exception as e:
+            logger.warning("Không thể lưu ROI đèn vào config: %s", e)
+
+        self._status.showMessage(f"🎯 Đã khóa vị trí cây đèn tín hiệu: {roi}")
+        logger.info(f"Vùng đèn ROI mới: {roi}")
 
     # ------------------------------------------------------------------
     # ĐÓNG CỬA SỔ

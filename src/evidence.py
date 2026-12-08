@@ -164,6 +164,17 @@ class EvidenceExtractor:
             logger.info(f"Đã xuất clip bằng chứng: {clip_path} ({len(clip_frames)} frames @ {self.fps}fps)")
 
         # --- 5. Lưu tệp siêu dữ liệu JSON ---
+        # --- 5. Tính mã băm SHA-256 niêm phong gói chứng cứ (NIST FIPS PUB 180-4) ---
+        import hashlib
+        hasher = hashlib.sha256()
+        for p in [path_before, path_crossing, path_after]:
+            if p.exists():
+                hasher.update(p.read_bytes())
+        if clip_path.exists():
+            hasher.update(clip_path.read_bytes())
+        sha256_seal = hasher.hexdigest()
+
+        # --- 6. Lưu tệp siêu dữ liệu JSON ---
         info_data = {
             "violation_id": event.violation_id,
             "track_id": event.track_id,
@@ -174,6 +185,7 @@ class EvidenceExtractor:
             "stop_line_frame": event.stop_line_frame,
             "confirm_line_frame": event.confirm_line_frame,
             "status": event.status,
+            "sha256_seal": sha256_seal,
             "files": {
                 "frame_before": "frame_before.jpg",
                 "frame_crossing": "frame_crossing.jpg",
